@@ -137,6 +137,28 @@ func FormatShellExports(entries []Entry) (string, error) {
 	return b.String(), nil
 }
 
+// FormatFishExports formats entries as fish `set -gx KEY 'value'` lines.
+func FormatFishExports(entries []Entry) (string, error) {
+	var b strings.Builder
+	for _, e := range entries {
+		if !validEnvKey.MatchString(e.Key) {
+			return "", fmt.Errorf("invalid environment variable name: %q", e.Key)
+		}
+		b.WriteString("set -gx ")
+		b.WriteString(e.Key)
+		b.WriteByte(' ')
+		b.WriteString(fishQuote(e.Value))
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+func fishQuote(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `'`, `\'`)
+	return "'" + s + "'"
+}
+
 // ShellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
 func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"

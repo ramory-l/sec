@@ -16,10 +16,20 @@ func (f fakeKeychain) ResolveAgeKey(string, string) (string, error) { return f.k
 
 type fakeSops struct {
 	plain []byte
+	calls *int
+	err   error
 }
 
-func (f fakeSops) Decrypt(string, string) ([]byte, error) { return f.plain, nil }
-func (f fakeSops) Edit(string, string) error              { return nil }
+func (f fakeSops) Decrypt(string, string) ([]byte, error) {
+	if f.calls != nil {
+		*f.calls++
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.plain, nil
+}
+func (f fakeSops) Edit(string, string) error { return nil }
 
 func TestCLICommands(t *testing.T) {
 	tmp := t.TempDir()
@@ -96,5 +106,74 @@ func TestCLICommands(t *testing.T) {
 	}
 	if _, err := os.Stat(parts[0]); !os.IsNotExist(err) {
 		t.Fatalf("temp file %q was not cleaned up", parts[0])
+	}
+}
+
+func TestCLIInit(t *testing.T) {
+	tmp := t.TempDir()
+	encPath := filepath.Join(tmp, "secrets.enc.yaml")
+	if err := os.WriteFile(encPath, []byte("env:\n  FOO: ENC[mock]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte("env:\n  FOO: bar baz\n")
+
+	// 1. First init exports env + _SEC_LOADED='1'
+	calls := 0
+	var out bytes.Buffer
+	app := App{
+		Stdout:   &out,
+		Keychain: fakeKeychain{key: "AGE-SECRET-KEY-TEST"},
+		Sops:     fakeSops{plain: plain, calls: &calls},
+		Config: config.Options{
+			FlagFile: encPath,
+			HomeDir:  tmp,
+			WorkDir:  tmp,
+			Getenv:   func(string) string { return "" },
+		},
+	}
+	if err := app.Run([]string{"init", "zsh"}); err != nil {
+		t.Fatalf("init zsh failed: %v", err)
+	}
+	want := "export FOO='bar baz'\nexport _SEC_LOADED='1'\n"
+	if out.String() != want {
+		t.Fatalf("init zsh:\ngot:\n%s\nwant:\n%s", out.String(), want)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 decrypt call, got %d", calls)
+	}
+
+	// 2. When _SEC_LOADED=1, init is a no-op and does NOT call Decrypt
+	out.Reset()
+	app.Config.Getenv = func(k string) string {
+		if k == "_SEC_LOADED" {
+			return "1"
+		}
+		return ""
+	}
+	if err := app.Run([]string{"init"}); err != nil {
+		t.Fatalf("guarded init failed: %v", err)
+	}
+	if out.Len() != 0 || calls != 1 {
+		t.Fatalf("expected no-op, got out=%q calls=%d", out.String(), calls)
+	}
+
+	// 3. --force bypasses _SEC_LOADED=1
+	if err := app.Run([]string{"init", "--force", "fish"}); err != nil {
+		t.Fatalf("init --force fish failed: %v", err)
+	}
+	wantFish := "set -gx FOO 'bar baz'\nset -gx _SEC_LOADED '1'\n"
+	if out.String() != wantFish || calls != 2 {
+		t.Fatalf("init --force fish:\ngot:\n%s\nwant:\n%s\ncalls=%d", out.String(), wantFish, calls)
+	}
+
+	// 4. Missing file fails silently unless --strict is passed
+	out.Reset()
+	app.Config.FlagFile = filepath.Join(tmp, "missing.enc.yaml")
+	app.Config.Getenv = func(string) string { return "" }
+	if err := app.Run([]string{"init"}); err != nil || out.Len() != 0 {
+		t.Fatalf("expected silent no-op on missing file, got err=%v out=%q", err, out.String())
+	}
+	if err := app.Run([]string{"init", "--strict"}); err == nil {
+		t.Fatal("expected error with --strict on missing file")
 	}
 }

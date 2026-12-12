@@ -52,6 +52,22 @@ projects:   # Per-project key/value maps injected via `sec run`
 files:      # Multi-line credential files injected via `sec file`
 ```
 
+## Shell Integration (Auto-load `env:`)
+
+Add one line to `~/.zshenv` (runs in both interactive shells and non-interactive agent/script shells) or `~/.zshrc`:
+
+```zsh
+eval "$(/opt/homebrew/bin/sec init)"
+```
+
+`sec init` exports everything under `env:` once per process tree (guarded by `_SEC_LOADED=1`) and fails silently if the Keychain is locked so shell startup never breaks. To reload after `sec edit` in an existing shell:
+
+```zsh
+eval "$(sec init --force)"
+```
+
+Supported shells: `sh` (default), `zsh`, `bash`, `fish` (`sec init fish | source`).
+
 ## Usage
 
 ```bash

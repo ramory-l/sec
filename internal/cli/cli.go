@@ -101,6 +101,8 @@ dispatch:
 	case "version":
 		a.printVersion()
 		return nil
+	case "init":
+		return a.cmdInit(flagFile, cmdArgs)
 	}
 
 	cfgOpts := a.Config
@@ -128,6 +130,78 @@ dispatch:
 	default:
 		return fmt.Errorf("unknown command %q (run `sec --help`)", cmd)
 	}
+}
+
+func (a App) cmdInit(flagFile string, args []string) error {
+	var force, strict bool
+	shell := "sh"
+
+	for _, arg := range args {
+		switch arg {
+		case "--force":
+			force = true
+		case "--strict":
+			strict = true
+		case "sh", "zsh", "bash", "fish":
+			shell = arg
+		default:
+			return fmt.Errorf("usage: sec init [--force] [--strict] [sh|zsh|bash|fish] (unexpected arg %q)", arg)
+		}
+	}
+
+	getenv := a.Config.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if !force && getenv("_SEC_LOADED") == "1" {
+		return nil
+	}
+
+	cfgOpts := a.Config
+	if flagFile != "" {
+		cfgOpts.FlagFile = flagFile
+	}
+	res, err := config.Resolve(cfgOpts)
+	if err != nil {
+		if strict {
+			return err
+		}
+		return nil
+	}
+
+	plain, err := a.decrypt(res)
+	if err != nil {
+		if strict {
+			return err
+		}
+		return nil
+	}
+
+	entries, err := store.SectionMap(plain, "env")
+	if err != nil {
+		if strict {
+			return err
+		}
+		return nil
+	}
+
+	entries = append(entries, store.Entry{Key: "_SEC_LOADED", Value: "1"})
+
+	var out string
+	if shell == "fish" {
+		out, err = store.FormatFishExports(entries)
+	} else {
+		out, err = store.FormatShellExports(entries)
+	}
+	if err != nil {
+		if strict {
+			return err
+		}
+		return nil
+	}
+
+	_, err = io.WriteString(a.Stdout, out)
+	return err
 }
 
 func (a App) cmdList(res config.Resolved) error {
@@ -347,6 +421,7 @@ func (a App) printUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: sec [-f <path>] <command> [args...]
 
 Commands:
+  init [--force] [shell]        Print guarded shell exports for eval in ~/.zshenv or ~/.zshrc
   list                          List all secret keys (no decryption, no values)
   edit                          Edit secrets file via sops in $VISUAL/$EDITOR
   get <dot.path>                Print a single decrypted value (e.g. env.MY_KEY)
