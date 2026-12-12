@@ -12,6 +12,7 @@ import (
 // Runner abstracts invoking the sops CLI so higher layers are unit-testable.
 type Runner interface {
 	Decrypt(filePath, ageKey string) ([]byte, error)
+	Encrypt(filePath, ageKey string, plaintextYAML []byte) ([]byte, error)
 	Edit(filePath, ageKey string) error
 }
 
@@ -41,6 +42,40 @@ func (r CLIRunner) Decrypt(filePath, ageKey string) ([]byte, error) {
 			return nil, fmt.Errorf("sops decrypt failed: %s", msg)
 		}
 		return nil, fmt.Errorf("sops decrypt failed: %w", err)
+	}
+	return stdout.Bytes(), nil
+}
+
+// Encrypt encrypts plaintextYAML in memory using `.sops.yaml` rules in filePath's
+// directory and returns the SOPS-encrypted YAML bytes.
+func (r CLIRunner) Encrypt(filePath, ageKey string, plaintextYAML []byte) ([]byte, error) {
+	bin, err := r.findBinary()
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command(
+		bin,
+		"--encrypt",
+		"--filename-override", filepath.Base(filePath),
+		"--input-type", "yaml",
+		"--output-type", "yaml",
+		"/dev/stdin",
+	)
+	cmd.Dir = filepath.Dir(filePath)
+	cmd.Env = withAgeKey(os.Environ(), ageKey)
+	cmd.Stdin = bytes.NewReader(plaintextYAML)
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("sops encrypt failed: %s", msg)
+		}
+		return nil, fmt.Errorf("sops encrypt failed: %w", err)
 	}
 	return stdout.Bytes(), nil
 }

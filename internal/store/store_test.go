@@ -79,3 +79,82 @@ files:
 		t.Fatal("expected error for invalid env key")
 	}
 }
+
+func TestSetAndUnset(t *testing.T) {
+	initial := []byte("env:\n  FOO: old\nprojects: {}\nfiles: {}\n")
+
+	// Update existing key
+	updated, err := Set(initial, "env.FOO", "new")
+	if err != nil {
+		t.Fatalf("Set update failed: %v", err)
+	}
+	if got, err := Get(updated, "env.FOO"); err != nil || got != "new" {
+		t.Fatalf("Get env.FOO = %q, %v", got, err)
+	}
+
+	// Create nested project key automatically (converts `{}` flow mapping)
+	updated, err = Set(updated, "projects.vpnbot.DB_DSN", "postgres://user:pass@host/db")
+	if err != nil {
+		t.Fatalf("Set nested failed: %v", err)
+	}
+	if got, err := Get(updated, "projects.vpnbot.DB_DSN"); err != nil || got != "postgres://user:pass@host/db" {
+		t.Fatalf("Get nested = %q, %v", got, err)
+	}
+
+	// Multi-line file value
+	updated, err = Set(updated, "files.key_json", "{\n  \"a\": 1\n}\n")
+	if err != nil {
+		t.Fatalf("Set multiline failed: %v", err)
+	}
+	if got, err := Get(updated, "files.key_json"); err != nil || got != "{\n  \"a\": 1\n}\n" {
+		t.Fatalf("Get multiline = %q, %v", got, err)
+	}
+
+	// Reject invalid env var name under env/projects
+	if _, err := Set(updated, "env.BAD-NAME", "x"); err == nil {
+		t.Fatal("expected error for invalid env var name")
+	}
+
+	// Unset existing key
+	updated, removed, err := Unset(updated, "env.FOO")
+	if err != nil || !removed {
+		t.Fatalf("Unset env.FOO: removed=%v err=%v", removed, err)
+	}
+	if _, err := Get(updated, "env.FOO"); err == nil {
+		t.Fatal("expected env.FOO to be removed")
+	}
+
+	// Unset missing key returns removed=false
+	if _, removed, err := Unset(updated, "env.NOPE"); err != nil || removed {
+		t.Fatalf("expected removed=false, got removed=%v err=%v", removed, err)
+	}
+}
+
+func TestParseDotenv(t *testing.T) {
+	raw := []byte(`
+# comment line
+export FOO=bar
+QUOTED_SINGLE='hello # not comment'
+QUOTED_DOUBLE="line1\nline2 \"ok\""
+UNQUOTED_WITH_COMMENT=abc123 # trailing comment
+FOO=override
+`)
+	entries, err := ParseDotenv(raw)
+	if err != nil {
+		t.Fatalf("ParseDotenv failed: %v", err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries, got %d: %+v", len(entries), entries)
+	}
+	want := []Entry{
+		{Key: "FOO", Value: "override"},
+		{Key: "QUOTED_SINGLE", Value: "hello # not comment"},
+		{Key: "QUOTED_DOUBLE", Value: "line1\nline2 \"ok\""},
+		{Key: "UNQUOTED_WITH_COMMENT", Value: "abc123"},
+	}
+	for i := range want {
+		if entries[i] != want[i] {
+			t.Fatalf("entry %d = %+v, want %+v", i, entries[i], want[i])
+		}
+	}
+}

@@ -15,9 +15,10 @@ type fakeKeychain struct{ key string }
 func (f fakeKeychain) ResolveAgeKey(string, string) (string, error) { return f.key, nil }
 
 type fakeSops struct {
-	plain []byte
-	calls *int
-	err   error
+	plain       []byte
+	lastWritten *[]byte
+	calls       *int
+	err         error
 }
 
 func (f fakeSops) Decrypt(string, string) ([]byte, error) {
@@ -27,8 +28,23 @@ func (f fakeSops) Decrypt(string, string) ([]byte, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	if f.lastWritten != nil && len(*f.lastWritten) > 0 {
+		return *f.lastWritten, nil
+	}
 	return f.plain, nil
 }
+
+func (f fakeSops) Encrypt(_ string, _ string, plaintextYAML []byte) ([]byte, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	cp := append([]byte(nil), plaintextYAML...)
+	if f.lastWritten != nil {
+		*f.lastWritten = cp
+	}
+	return cp, nil
+}
+
 func (f fakeSops) Edit(string, string) error { return nil }
 
 func TestCLICommands(t *testing.T) {
@@ -175,5 +191,85 @@ func TestCLIInit(t *testing.T) {
 	}
 	if err := app.Run([]string{"init", "--strict"}); err == nil {
 		t.Fatal("expected error with --strict on missing file")
+	}
+}
+
+func TestCLISetImportUnset(t *testing.T) {
+	tmp := t.TempDir()
+	encPath := filepath.Join(tmp, "secrets.enc.yaml")
+	initial := []byte("env:\n  EXISTING: one\nprojects: {}\nfiles: {}\n")
+	if err := os.WriteFile(encPath, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var state []byte
+	newApp := func(stdin string) (*bytes.Buffer, App) {
+		var out bytes.Buffer
+		return &out, App{
+			Stdin:    strings.NewReader(stdin),
+			Stdout:   &out,
+			Keychain: fakeKeychain{key: "AGE-SECRET-KEY-TEST"},
+			Sops:     fakeSops{plain: initial, lastWritten: &state},
+			Config: config.Options{
+				FlagFile: encPath,
+				HomeDir:  tmp,
+				WorkDir:  tmp,
+				Getenv:   func(string) string { return "" },
+			},
+		}
+	}
+
+	// 1. set env key from stdin (trims trailing newline, never prints secret)
+	out, app := newApp("super-secret-value\n")
+	if err := app.Run([]string{"set", "env.NEW_TOKEN"}); err != nil {
+		t.Fatalf("set failed: %v", err)
+	}
+	if out.String() != "updated env.NEW_TOKEN\n" || strings.Contains(out.String(), "super-secret-value") {
+		t.Fatalf("unexpected set output: %q", out.String())
+	}
+
+	out, app = newApp("")
+	if err := app.Run([]string{"get", "env.NEW_TOKEN"}); err != nil {
+		t.Fatalf("get after set failed: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "super-secret-value" {
+		t.Fatalf("got %q, want %q", got, "super-secret-value")
+	}
+
+	// 2. import dotenv with --rm into projects.vpnbot
+	dotenvPath := filepath.Join(tmp, "creds.env")
+	if err := os.WriteFile(dotenvPath, []byte("DB_DSN=postgres://x\nAPI_KEY='secret-k'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, app = newApp("")
+	if err := app.Run([]string{"import", dotenvPath, "projects.vpnbot", "--rm"}); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	if out.String() != "imported 2 key(s) into projects.vpnbot (DB_DSN, API_KEY)\n" {
+		t.Fatalf("unexpected import output: %q", out.String())
+	}
+	if _, err := os.Stat(dotenvPath); !os.IsNotExist(err) {
+		t.Fatalf("source dotenv file was not removed by --rm")
+	}
+
+	out, app = newApp("")
+	if err := app.Run([]string{"get", "projects.vpnbot.API_KEY"}); err != nil {
+		t.Fatalf("get imported failed: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "secret-k" {
+		t.Fatalf("got %q, want %q", got, "secret-k")
+	}
+
+	// 3. unset removes key
+	out, app = newApp("")
+	if err := app.Run([]string{"unset", "env.NEW_TOKEN"}); err != nil {
+		t.Fatalf("unset failed: %v", err)
+	}
+	if out.String() != "removed env.NEW_TOKEN\n" {
+		t.Fatalf("unexpected unset output: %q", out.String())
+	}
+	out, app = newApp("")
+	if err := app.Run([]string{"get", "env.NEW_TOKEN"}); err == nil {
+		t.Fatal("expected error after unset")
 	}
 }

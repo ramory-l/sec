@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/ramory-l/sec/internal/keychain"
 	"github.com/ramory-l/sec/internal/sops"
 	"github.com/ramory-l/sec/internal/store"
+	"golang.org/x/term"
 )
 
 // BuildInfo carries version metadata set via -ldflags.
@@ -26,6 +28,7 @@ type BuildInfo struct {
 // App bundles dependencies for testability.
 type App struct {
 	Build    BuildInfo
+	Stdin    io.Reader
 	Stdout   io.Writer
 	Stderr   io.Writer
 	Keychain keychain.Resolver
@@ -44,6 +47,9 @@ func (e ExitError) Error() string {
 
 // Run parses arguments and executes the requested subcommand.
 func (a App) Run(args []string) error {
+	if a.Stdin == nil {
+		a.Stdin = os.Stdin
+	}
 	if a.Stdout == nil {
 		a.Stdout = os.Stdout
 	}
@@ -121,6 +127,12 @@ dispatch:
 		return a.cmdEdit(resolved)
 	case "get":
 		return a.cmdGet(resolved, cmdArgs)
+	case "set":
+		return a.cmdSet(resolved, cmdArgs)
+	case "unset":
+		return a.cmdUnset(resolved, cmdArgs)
+	case "import":
+		return a.cmdImport(resolved, cmdArgs)
 	case "env":
 		return a.cmdEnv(resolved, cmdArgs)
 	case "run":
@@ -244,6 +256,156 @@ func (a App) cmdGet(res config.Resolved, args []string) error {
 	return err
 }
 
+func (a App) cmdSet(res config.Resolved, args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: sec set <dot.path>")
+	}
+	dotPath := strings.TrimPrefix(strings.TrimSpace(args[0]), ".")
+	if dotPath == "" {
+		return errors.New("usage: sec set <dot.path>")
+	}
+
+	val, err := a.readSecretInput(dotPath)
+	if err != nil {
+		return err
+	}
+	if val == "" {
+		return fmt.Errorf("empty value for %s", dotPath)
+	}
+
+	plain, ageKey, err := a.decryptWithKey(res)
+	if err != nil {
+		return err
+	}
+	updated, err := store.Set(plain, dotPath, val)
+	if err != nil {
+		return err
+	}
+	if err := a.encryptAndWrite(res.File, ageKey, updated); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.Stdout, "updated %s\n", dotPath)
+	return err
+}
+
+func (a App) cmdUnset(res config.Resolved, args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: sec unset <dot.path>")
+	}
+	dotPath := strings.TrimPrefix(strings.TrimSpace(args[0]), ".")
+	if dotPath == "" {
+		return errors.New("usage: sec unset <dot.path>")
+	}
+
+	plain, ageKey, err := a.decryptWithKey(res)
+	if err != nil {
+		return err
+	}
+	updated, removed, err := store.Unset(plain, dotPath)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return fmt.Errorf("key not found: %s", dotPath)
+	}
+	if err := a.encryptAndWrite(res.File, ageKey, updated); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.Stdout, "removed %s\n", dotPath)
+	return err
+}
+
+func (a App) cmdImport(res config.Resolved, args []string) error {
+	var removeSource bool
+	var positional []string
+	for _, arg := range args {
+		switch arg {
+		case "--rm":
+			removeSource = true
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("unknown flag for import: %s", arg)
+			}
+			positional = append(positional, arg)
+		}
+	}
+	if len(positional) < 1 || len(positional) > 2 {
+		return errors.New("usage: sec import [--rm] <dotenv-file> [section]")
+	}
+
+	srcPath := positional[0]
+	section := "env"
+	if len(positional) == 2 {
+		section = strings.TrimPrefix(strings.TrimSpace(positional[1]), ".")
+	}
+	if section == "" {
+		return errors.New("section cannot be empty")
+	}
+
+	rawDotenv, err := os.ReadFile(srcPath)
+	if err != nil {
+		return fmt.Errorf("read dotenv %s: %w", srcPath, err)
+	}
+	entries, err := store.ParseDotenv(rawDotenv)
+	if err != nil {
+		return fmt.Errorf("parse dotenv %s: %w", srcPath, err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("no keys found in %s", srcPath)
+	}
+
+	plain, ageKey, err := a.decryptWithKey(res)
+	if err != nil {
+		return err
+	}
+
+	updated := plain
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		updated, err = store.Set(updated, section+"."+e.Key, e.Value)
+		if err != nil {
+			return err
+		}
+		names = append(names, e.Key)
+	}
+
+	if err := a.encryptAndWrite(res.File, ageKey, updated); err != nil {
+		return err
+	}
+	if removeSource {
+		if err := os.Remove(srcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("imported secrets, but failed to remove %s: %w", srcPath, err)
+		}
+	}
+
+	_, err = fmt.Fprintf(a.Stdout, "imported %d key(s) into %s (%s)\n", len(names), section, strings.Join(names, ", "))
+	return err
+}
+
+func (a App) readSecretInput(dotPath string) (string, error) {
+	if f, ok := a.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprintf(a.Stderr, "Enter value for %s: ", dotPath)
+		raw, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(a.Stderr)
+		if err != nil {
+			return "", fmt.Errorf("read secret: %w", err)
+		}
+		return string(raw), nil
+	}
+
+	raw, err := io.ReadAll(a.Stdin)
+	if err != nil {
+		return "", fmt.Errorf("read stdin: %w", err)
+	}
+	val := string(raw)
+	// Preserve exact bytes for multi-line files.*; trim a single trailing newline for scalar secrets.
+	if !strings.HasPrefix(dotPath, "files.") {
+		val = strings.TrimSuffix(val, "\r\n")
+		val = strings.TrimSuffix(val, "\n")
+	}
+	return val, nil
+}
+
 func (a App) cmdEnv(res config.Resolved, args []string) error {
 	section := "env"
 	if len(args) == 1 {
@@ -355,14 +517,64 @@ func (a App) cmdFile(res config.Resolved, args []string) error {
 }
 
 func (a App) decrypt(res config.Resolved) ([]byte, error) {
+	plain, _, err := a.decryptWithKey(res)
+	return plain, err
+}
+
+func (a App) decryptWithKey(res config.Resolved) ([]byte, string, error) {
 	if _, err := os.Stat(res.File); err != nil {
-		return nil, fmt.Errorf("secrets file not found: %s", res.File)
+		return nil, "", fmt.Errorf("secrets file not found: %s", res.File)
 	}
 	ageKey, err := a.Keychain.ResolveAgeKey(res.KeychainService, res.KeychainAccount)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return a.Sops.Decrypt(res.File, ageKey)
+	plain, err := a.Sops.Decrypt(res.File, ageKey)
+	if err != nil {
+		return nil, "", err
+	}
+	return plain, ageKey, nil
+}
+
+func (a App) encryptAndWrite(targetPath, ageKey string, plaintextYAML []byte) error {
+	encrypted, err := a.Sops.Encrypt(targetPath, ageKey, plaintextYAML)
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".sec-write-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	perm := os.FileMode(0o600)
+	if info, err := os.Stat(targetPath); err == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(encrypted); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("replace %s: %w", targetPath, err)
+	}
+	cleanup = false
+	return nil
 }
 
 func buildChildEnv(base []string, overlay []store.Entry) []string {
@@ -425,6 +637,9 @@ Commands:
   list                          List all secret keys (no decryption, no values)
   edit                          Edit secrets file via sops in $VISUAL/$EDITOR
   get <dot.path>                Print a single decrypted value (e.g. env.MY_KEY)
+  set <dot.path>                Set a secret from hidden prompt or stdin (never argv)
+  unset <dot.path>              Remove a secret key or section
+  import [--rm] <file> [sect]   Import KEY=VALUE pairs from a dotenv file (default: env)
   env [section]                 Print POSIX 'export K=V' lines (default: env)
   run <project> -- <cmd...>     Run command with projects.<project> exported in memory
   file <name> -- <cmd...>       Expose files.<name> as a temp 0600 file (replaces '{}')

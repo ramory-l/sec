@@ -77,6 +77,18 @@ sec list
 # Edit the store in $VISUAL / $EDITOR via sops
 sec edit
 
+# Set a single secret via hidden terminal prompt or stdin (never argv)
+sec set env.OPENAI_API_KEY
+pbpaste | sec set env.OPENAI_API_KEY
+sec set files.service_key_json < key.json
+
+# Bulk-import KEY=VALUE pairs from a dotenv file (with --rm to delete source after encryption)
+sec import /tmp/creds.env --rm
+sec import ./app.env projects.my_app --rm
+
+# Remove a key or section
+sec unset env.OLD_TOKEN
+
 # Print POSIX-quoted `export K=V` lines (default section: env)
 eval "$(sec env)"
 
