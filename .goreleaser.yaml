@@ -1,0 +1,60 @@
+version: 2
+
+project_name: sec
+
+before:
+  hooks:
+    - go mod tidy
+    - go test -race ./...
+
+builds:
+  - id: sec
+    main: ./cmd/sec
+    binary: sec
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+      - -X main.commit={{.ShortCommit}}
+      - -X main.date={{.Date}}
+
+archives:
+  - id: sec
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+brews:
+  - name: sec
+    repository:
+      owner: ramory-l
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/ramory-l/sec"
+    description: "Minimal SOPS + age secrets CLI with macOS Keychain integration"
+    license: "MIT"
+    dependencies:
+      - name: sops
+      - name: age
+    test: |
+      assert_match version.to_s, shell_output("#{bin}/sec --version")
